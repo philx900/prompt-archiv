@@ -6,11 +6,18 @@ Diese Schritt-für-Schritt-Anleitung richtet sich an Einsteiger. Sie zeigt, wie 
 
 ---
 
-## 1. Installation & Start
+## 1. Installation in VS Code
 
-**Terminal öffnen:** z. B. in Visual Studio / VS Code über *Ansicht → Terminal* (oder `Strg + Ö`), alternativ die Windows-PowerShell.
+**Voraussetzungen:**
 
-**In den Projektordner wechseln:**
+- **Python 3.10 oder neuer** von [python.org](https://www.python.org/downloads/). Beim Installieren unbedingt das Häkchen bei **„Add python.exe to PATH“** setzen.
+- **Visual Studio Code** mit der Erweiterung **„Python“** von Microsoft (links in der Seitenleiste auf *Erweiterungen* klicken, „Python“ suchen, installieren).
+
+**Projektordner öffnen:** In VS Code *Datei → Ordner öffnen…* wählen und den Ordner mit `prompt_archiv.py` auswählen. Dann startet das Terminal automatisch im richtigen Ordner.
+
+**Terminal öffnen:** *Ansicht → Terminal* (oder `Strg + Ö`). Unten öffnet sich eine PowerShell.
+
+**Falls nötig, in den Projektordner wechseln:**
 
 ```powershell
 cd "C:\Prompt Archiv"
@@ -27,16 +34,30 @@ python -m pip install --upgrade pip
 **Alle benötigten Pakete installieren:**
 
 ```powershell
-python -m pip install -r requirements.txt pyinstaller
+python -m pip install customtkinter pillow fpdf2 pyinstaller
 ```
 
 Das installiert `customtkinter` (Oberfläche), `pillow` (Bilder), `fpdf2` (PDF-Export) und `pyinstaller` (EXE-Erstellung).
+
+> Alternativ geht auch `python -m pip install -r requirements.txt pyinstaller` – das installiert dieselben Pakete aus der Datei `requirements.txt`.
+
+**Prüfen, ob alles installiert ist:**
+
+```powershell
+python -m pip list
+```
+
+In der Liste sollten `customtkinter`, `pillow`, `fpdf2` und `pyinstaller` auftauchen.
+
+> **Fehler „python wurde nicht gefunden“?** Verwende stattdessen den Windows-Starter `py`, z. B. `py -m pip install customtkinter pillow fpdf2 pyinstaller`. Oder installiere Python neu und setze dabei das Häkchen bei „Add python.exe to PATH“. Danach VS Code neu starten.
 
 **Programm direkt testen:**
 
 ```powershell
 python prompt_archiv.py
 ```
+
+Oder in VS Code `prompt_archiv.py` öffnen und oben rechts auf das ▶-Symbol (*Run Python File*) klicken.
 
 ---
 
