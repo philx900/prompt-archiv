@@ -27,6 +27,8 @@ python prompt_archiv.py
 
 Optional: Lege eine `logo.png` (oder `logo.jpg`) neben das Skript, dann erscheint sie im Titel und auf dem Startbildschirm.
 
+📖 **Schritt-für-Schritt-Anleitung für Einsteiger** (Installation, Logo, EXE-Erstellung): [ANLEITUNG.md](ANLEITUNG.md)
+
 ### Als .exe bauen (Windows, optional)
 
 ```bash
@@ -79,6 +81,8 @@ python prompt_archiv.py
 ```
 
 Optional: put a `logo.png` (or `logo.jpg`) next to the script to show it in the title bar and on the home screen.
+
+📖 A beginner-friendly step-by-step guide (in German) is available in [ANLEITUNG.md](ANLEITUNG.md).
 
 ### Data storage
 
