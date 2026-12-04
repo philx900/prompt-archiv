@@ -1,0 +1,21 @@
+# Persönliche Daten / personal data (never commit!)
+prompt_archiv.db
+Archiv_Bilder/
+LoRA_Alben/
+app.log
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# PyInstaller
+build/
+dist/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
