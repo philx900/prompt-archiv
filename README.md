@@ -49,7 +49,7 @@ Diese Dateien sind per `.gitignore` von Git ausgeschlossen – deine persönlich
 
 ## Lizenz
 
-[MIT](LICENSE) © 2026 BlackCrowX900
+[MIT](LICENSE) © 2026 BlackCrow X900
 
 ---
 
@@ -86,4 +86,4 @@ Everything stays local in the program folder (`prompt_archiv.db`, `Archiv_Bilder
 
 ### License
 
-[MIT](LICENSE) © 2026 BlackCrowX900
+[MIT](LICENSE) © 2026 BlackCrow X900
