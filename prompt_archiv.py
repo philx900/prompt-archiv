@@ -15,6 +15,8 @@ import uuid
 import zipfile
 import tempfile
 import logging
+import hashlib
+import hmac
 from PIL import Image, ImageOps
 from datetime import datetime
 from fpdf import FPDF
@@ -193,6 +195,11 @@ class PromptArchivApp(ctk.CTk):
         self.items_per_page = 100
         self.current_lora_album_id = None
 
+        # Tresor (passwortgeschützter Bereich)
+        self.vault_unlocked = False
+        self.vault_page = 1
+        self.vault_selected = {}
+
         # Tracking für die Massenverarbeitung
         self.selected_entries = {}
 
@@ -239,7 +246,7 @@ class PromptArchivApp(ctk.CTk):
         )
         self.title_label.pack(pady=(20, 10))
 
-        self.tabview = ctk.CTkTabview(self)
+        self.tabview = ctk.CTkTabview(self, command=self.on_tab_change)
         self.tabview.pack(fill="both", expand=True, padx=20, pady=10)
 
         self.tab_home = self.tabview.add("Home")
@@ -247,6 +254,7 @@ class PromptArchivApp(ctk.CTk):
         self.tab_neu = self.tabview.add("Neuer Eintrag")
         self.tab_creator = self.tabview.add("Prompt Creator")
         self.tab_lora = self.tabview.add("LoRA Training")
+        self.tab_tresor = self.tabview.add("Tresor")
         self.tab_system = self.tabview.add("System & Import")
 
         self.setup_home_tab()
@@ -254,6 +262,7 @@ class PromptArchivApp(ctk.CTk):
         self.setup_add_tab()
         self.setup_creator_tab()
         self.setup_lora_tab()
+        self.setup_vault_tab()
         self.setup_system_tab()
 
         self.load_gallery()
@@ -281,6 +290,13 @@ class PromptArchivApp(ctk.CTk):
             cursor.execute("CREATE TABLE IF NOT EXISTS custom_creator_opts (category TEXT, option_text TEXT)")
             cursor.execute("CREATE TABLE IF NOT EXISTS lora_albums (id TEXT PRIMARY KEY, name TEXT)")
             cursor.execute("CREATE TABLE IF NOT EXISTS lora_images (id TEXT PRIMARY KEY, album_id TEXT, image_path TEXT)")
+
+            # Tresor: Markierung für geschützte Einträge + Einstellungen (Passwort-Hash)
+            try:
+                cursor.execute("ALTER TABLE entries ADD COLUMN is_vault INTEGER DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
+            cursor.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
 
     def migrate_to_relative_paths(self):
         """Wandelt alte feste Pfade (z. B. I:\\... oder L:\\...) einmalig in portable relative Pfade um."""
@@ -327,6 +343,9 @@ Ein dynamischer Baukasten für Winkel, Licht und Styles. Erstelle eigene Formeln
 
 ► LORA TRAINING STUDIO
 Bereite Bilder für das Training vor. Nutze die Großansicht zur Kontrolle und exportiere Alben als ZIP-Datei.
+
+► TRESOR
+Verschiebe private oder anstößige Bilder in einen passwortgeschützten Bereich.
 
 ► INTELLIGENTE WARTUNG
 Das System-Modul bietet dir Fuzzy-Matching für Duplikate und ein speicherschonendes 1-Klick-ZIP-Backup.
@@ -376,6 +395,9 @@ Das System-Modul bietet dir Fuzzy-Matching für Duplikate und ein speicherschone
         self.btn_mass_del = ctk.CTkButton(self.mass_action_frame, text="🗑 Ausgewählte löschen", fg_color="#ef4444", hover_color="#b91c1c", width=150, command=self.mass_delete)
         self.btn_mass_del.pack(side="right", padx=10, pady=10)
 
+        self.btn_mass_vault = ctk.CTkButton(self.mass_action_frame, text="🔒 In Tresor", width=110, fg_color="#7c3aed", hover_color="#6d28d9", command=self.mass_to_vault)
+        self.btn_mass_vault.pack(side="right", padx=5, pady=10)
+
         self.btn_mass_move = ctk.CTkButton(self.mass_action_frame, text="In Kategorie verschieben ➔", width=180, fg_color="#3b82f6", command=self.mass_move)
         self.btn_mass_move.pack(side="right", padx=5, pady=10)
 
@@ -415,21 +437,43 @@ Das System-Modul bietet dir Fuzzy-Matching für Duplikate und ein speicherschone
             return
 
         if messagebox.askyesno("Löschen", f"Möchtest du die {len(ids_to_delete)} ausgewählten Bilder wirklich löschen?"):
-            with db_connection(self.db_path) as conn:
-                c = conn.cursor()
-                placeholders = ",".join(["?"] * len(ids_to_delete))
-
-                c.execute(f"SELECT image_path FROM entries WHERE id IN ({placeholders})", ids_to_delete)
-                for (img_path,) in c.fetchall():
-                    abs_path = resolve_path(self.data_path, img_path)
-                    if abs_path and os.path.exists(abs_path):
-                        try:
-                            os.remove(abs_path)
-                        except OSError as e:
-                            logging.warning("Datei konnte nicht gelöscht werden (%s): %s", abs_path, e)
-
-                c.execute(f"DELETE FROM entries WHERE id IN ({placeholders})", ids_to_delete)
+            self.delete_entries_with_files(ids_to_delete)
             self.load_gallery()
+
+    def delete_entries_with_files(self, ids):
+        """Löscht Einträge aus der Datenbank inkl. der zugehörigen Bilddateien."""
+        with db_connection(self.db_path) as conn:
+            c = conn.cursor()
+            placeholders = ",".join(["?"] * len(ids))
+
+            c.execute(f"SELECT image_path FROM entries WHERE id IN ({placeholders})", ids)
+            for (img_path,) in c.fetchall():
+                abs_path = resolve_path(self.data_path, img_path)
+                if abs_path and os.path.exists(abs_path):
+                    try:
+                        os.remove(abs_path)
+                    except OSError as e:
+                        logging.warning("Datei konnte nicht gelöscht werden (%s): %s", abs_path, e)
+
+            c.execute(f"DELETE FROM entries WHERE id IN ({placeholders})", ids)
+
+    def mass_to_vault(self):
+        ids_to_vault = self.get_selected_ids()
+        if not ids_to_vault:
+            messagebox.showwarning("Hinweis", "Du hast keine Bilder markiert!")
+            return
+
+        if not self.vault_has_password():
+            messagebox.showinfo("Tresor", "Lege zuerst im Tab 'Tresor' ein Passwort fest.")
+            self.tabview.set("Tresor")
+            return
+
+        with db_connection(self.db_path) as conn:
+            placeholders = ",".join(["?"] * len(ids_to_vault))
+            conn.cursor().execute(f"UPDATE entries SET is_vault=1 WHERE id IN ({placeholders})", ids_to_vault)
+
+        self.load_gallery()
+        messagebox.showinfo("Tresor", f"{len(ids_to_vault)} Bild(er) in den Tresor verschoben.")
 
     def mass_move(self):
         ids_to_move = self.get_selected_ids()
@@ -555,7 +599,10 @@ Das System-Modul bietet dir Fuzzy-Matching für Duplikate und ein speicherschone
             search_str = f"%{search}%"
             params.extend([search_str, search_str, search_str])
 
-        where_clause = " WHERE " + " AND ".join(conds) if conds else ""
+        # Tresor-Einträge nie in der normalen Galerie anzeigen
+        conds.append("(is_vault IS NULL OR is_vault = 0)")
+
+        where_clause = " WHERE " + " AND ".join(conds)
 
         with db_connection(self.db_path) as conn:
             c = conn.cursor()
@@ -611,6 +658,10 @@ Das System-Modul bietet dir Fuzzy-Matching für Duplikate und ein speicherschone
 
             lbl = ctk.CTkLabel(card, text=short_p, font=("Arial", 11), text_color="gray")
             lbl.pack(pady=5)
+
+        # Offenen Tresor mit aktualisieren (z. B. nach Speichern/Löschen im Detailfenster)
+        if self.vault_unlocked:
+            self.load_vault()
 
     def open_detail_view(self, entry_id):
         DetailWindow(self, entry_id, self.db_path, self.data_path)
@@ -1191,6 +1242,282 @@ Das System-Modul bietet dir Fuzzy-Matching für Duplikate und ein speicherschone
             messagebox.showinfo("Erfolg", "ZIP erfolgreich erstellt!")
 
     # ==========================================
+    # MODUL 6: TRESOR (passwortgeschützter Bereich)
+    # ==========================================
+    # Hinweis: Die Bilder werden nur im Programm versteckt, nicht verschlüsselt.
+    # Das Passwort wird nie im Klartext gespeichert, sondern als gesalzener PBKDF2-Hash.
+
+    @staticmethod
+    def _hash_password(password, salt=None):
+        salt = salt or os.urandom(16)
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+        return salt.hex() + "$" + digest.hex()
+
+    def _get_setting(self, key):
+        with db_connection(self.db_path) as conn:
+            row = conn.cursor().execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def _set_setting(self, key, value):
+        with db_connection(self.db_path) as conn:
+            conn.cursor().execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+
+    def vault_has_password(self):
+        return bool(self._get_setting("vault_password"))
+
+    def _check_vault_password(self, password):
+        stored = self._get_setting("vault_password")
+        if not stored or "$" not in stored:
+            return False
+        salt_hex = stored.split("$", 1)[0]
+        try:
+            candidate = self._hash_password(password, bytes.fromhex(salt_hex))
+        except ValueError:
+            return False
+        return hmac.compare_digest(candidate, stored)
+
+    def on_tab_change(self):
+        # Tresor automatisch sperren, sobald der Tab verlassen wird
+        if self.tabview.get() != "Tresor" and self.vault_unlocked:
+            self.show_vault_locked()
+
+    def setup_vault_tab(self):
+        self.vault_container = ctk.CTkFrame(self.tab_tresor, fg_color="transparent")
+        self.vault_container.pack(fill="both", expand=True)
+        self.show_vault_locked()
+
+    def _clear_vault_container(self):
+        for w in self.vault_container.winfo_children():
+            w.destroy()
+
+    def show_vault_locked(self):
+        self.vault_unlocked = False
+        self.vault_selected = {}
+        self._clear_vault_container()
+
+        box = ctk.CTkFrame(self.vault_container, fg_color="#2a2a2b", corner_radius=12)
+        box.place(relx=0.5, rely=0.4, anchor="center")
+
+        ctk.CTkLabel(box, text="🔒 TRESOR", font=("Arial", 24, "bold"), text_color="#a855f7").pack(padx=60, pady=(30, 10))
+
+        first_time = not self.vault_has_password()
+        info = "Lege ein Passwort für deinen Tresor fest." if first_time else "Dieser Bereich ist gesperrt."
+        ctk.CTkLabel(box, text=info, text_color="#a0a0a0").pack(padx=40, pady=(0, 15))
+
+        self.vault_pw1 = ctk.CTkEntry(box, show="•", width=260, placeholder_text="Passwort")
+        self.vault_pw1.pack(pady=5)
+        self.vault_pw2 = None
+
+        if first_time:
+            self.vault_pw2 = ctk.CTkEntry(box, show="•", width=260, placeholder_text="Passwort wiederholen")
+            self.vault_pw2.pack(pady=5)
+            self.vault_pw1.bind("<Return>", lambda e: self.vault_pw2.focus_set())
+            self.vault_pw2.bind("<Return>", lambda e: self.vault_submit())
+            ctk.CTkLabel(
+                box,
+                text="Hinweis: Die Bilder werden im Programm versteckt,\naber nicht verschlüsselt.",
+                font=("Arial", 11), text_color="#f59e0b"
+            ).pack(pady=(8, 0))
+        else:
+            self.vault_pw1.bind("<Return>", lambda e: self.vault_submit())
+
+        btn_text = "Passwort festlegen" if first_time else "Entsperren"
+        ctk.CTkButton(box, text=btn_text, fg_color="#8b5cf6", hover_color="#7c3aed", command=self.vault_submit).pack(pady=(15, 30))
+
+    def vault_submit(self):
+        pw = self.vault_pw1.get()
+
+        if self.vault_pw2 is not None:
+            if len(pw) < 4:
+                messagebox.showwarning("Tresor", "Das Passwort muss mindestens 4 Zeichen lang sein.")
+                return
+            if pw != self.vault_pw2.get():
+                messagebox.showwarning("Tresor", "Die Passwörter stimmen nicht überein.")
+                return
+            self._set_setting("vault_password", self._hash_password(pw))
+            messagebox.showinfo("Tresor", "Passwort festgelegt. Merke es dir gut!")
+        elif not self._check_vault_password(pw):
+            messagebox.showerror("Tresor", "Falsches Passwort.")
+            self.vault_pw1.delete(0, "end")
+            return
+
+        self.vault_unlocked = True
+        self.vault_page = 1
+        self.show_vault_unlocked()
+
+    def show_vault_unlocked(self):
+        self._clear_vault_container()
+
+        topbar = ctk.CTkFrame(self.vault_container, fg_color="#2a2a2b")
+        topbar.pack(fill="x", padx=10, pady=(0, 5))
+
+        ctk.CTkLabel(topbar, text="🔓 TRESOR", font=("Arial", 18, "bold"), text_color="#a855f7").pack(side="left", padx=15, pady=10)
+        self.lbl_vault_count = ctk.CTkLabel(topbar, text="0 Bilder", text_color="#a0a0a0")
+        self.lbl_vault_count.pack(side="left", padx=10)
+
+        ctk.CTkButton(topbar, text="🔒 Sperren", width=100, fg_color="#7c3aed", hover_color="#6d28d9", command=self.show_vault_locked).pack(side="right", padx=10)
+        ctk.CTkButton(topbar, text="Passwort ändern", width=130, fg_color="#4b5563", command=self.change_vault_password).pack(side="right", padx=5)
+
+        action_bar = ctk.CTkFrame(self.vault_container, fg_color="#2a2a2b")
+        action_bar.pack(fill="x", padx=10, pady=(0, 5))
+
+        self.vault_select_all_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(action_bar, text="Alle/Keine auswählen", variable=self.vault_select_all_var, command=self.vault_toggle_select_all).pack(side="left", padx=10, pady=10)
+
+        ctk.CTkButton(action_bar, text="🗑 Ausgewählte löschen", width=150, fg_color="#ef4444", hover_color="#b91c1c", command=self.vault_delete).pack(side="right", padx=10, pady=10)
+        ctk.CTkButton(action_bar, text="Aus Tresor holen ➔ Galerie", width=190, fg_color="#3b82f6", command=self.vault_release).pack(side="right", padx=5, pady=10)
+
+        self.vault_gallery = ctk.CTkScrollableFrame(self.vault_container)
+        self.vault_gallery.pack(fill="both", expand=True, padx=10, pady=5)
+
+        pag = ctk.CTkFrame(self.vault_container, fg_color="transparent")
+        pag.pack(fill="x", pady=5)
+        ctk.CTkButton(pag, text="< Vorherige", width=120, command=self.vault_prev_page).pack(side="left", padx=10)
+        self.lbl_vault_page = ctk.CTkLabel(pag, text="Seite 1 von 1", font=("Arial", 14, "bold"))
+        self.lbl_vault_page.pack(side="left", expand=True)
+        ctk.CTkButton(pag, text="Nächste >", width=120, command=self.vault_next_page).pack(side="right", padx=10)
+
+        self.load_vault()
+
+    def load_vault(self):
+        if not self.vault_unlocked:
+            return
+
+        for w in self.vault_gallery.winfo_children():
+            w.destroy()
+        self.vault_selected = {}
+        self.vault_select_all_var.set(False)
+
+        columns = 4
+        self.vault_gallery.grid_columnconfigure(0, weight=1)
+        self.vault_gallery.grid_columnconfigure(columns + 1, weight=1)
+
+        with db_connection(self.db_path) as conn:
+            c = conn.cursor()
+            total = c.execute("SELECT COUNT(*) FROM entries WHERE is_vault = 1").fetchone()[0]
+
+            self.vault_total_pages = math.ceil(total / self.items_per_page) if total > 0 else 1
+            if self.vault_page > self.vault_total_pages:
+                self.vault_page = self.vault_total_pages
+            offset = (self.vault_page - 1) * self.items_per_page
+
+            entries = c.execute(
+                "SELECT id, prompt, image_path FROM entries WHERE is_vault = 1 "
+                "ORDER BY CAST(id AS INTEGER) DESC, id DESC LIMIT ? OFFSET ?",
+                (self.items_per_page, offset)
+            ).fetchall()
+
+        self.lbl_vault_count.configure(text=f"{total} Bilder")
+        self.lbl_vault_page.configure(text=f"Seite {self.vault_page} von {self.vault_total_pages}")
+
+        if not entries:
+            ctk.CTkLabel(
+                self.vault_gallery,
+                text="Der Tresor ist leer.\nMarkiere Bilder in der Galerie und klicke auf „🔒 In Tresor“.",
+                font=("Arial", 14), text_color="#a0a0a0"
+            ).grid(row=0, column=1, columnspan=columns, pady=40)
+            return
+
+        for i, (eid, prompt_text, img_path) in enumerate(entries):
+            row = i // columns
+            col = (i % columns) + 1
+
+            card = ctk.CTkFrame(self.vault_gallery, width=200, height=265, corner_radius=10)
+            card.grid(row=row, column=col, padx=15, pady=15, sticky="n")
+            card.grid_propagate(False)
+
+            top_row = ctk.CTkFrame(card, fg_color="transparent", height=24)
+            top_row.pack(fill="x", padx=5, pady=(5, 0))
+            top_row.pack_propagate(False)
+
+            chk_var = ctk.BooleanVar(value=False)
+            self.vault_selected[eid] = chk_var
+            ctk.CTkCheckBox(top_row, text="", variable=chk_var, width=24, height=24).pack(side="left")
+            ctk.CTkLabel(top_row, text="🔒", font=("Arial", 11)).pack(side="right")
+
+            abs_img_path = resolve_path(self.data_path, img_path)
+            if abs_img_path and os.path.exists(abs_img_path):
+                try:
+                    img = load_thumbnail(abs_img_path, max_size=(360, 360), display_size=(180, 180))
+                    ctk.CTkButton(card, image=img, text="", fg_color="transparent", width=180, height=180, command=lambda e=eid: self.open_detail_view(e)).pack(pady=(5, 0))
+                except Exception as e:
+                    logging.warning("Tresor-Bild konnte nicht geladen werden (%s): %s", abs_img_path, e)
+
+            safe_p = str(prompt_text or "")
+            short_p = (safe_p.replace("\n", " ")[:20] + "..") if len(safe_p) > 20 else safe_p
+            ctk.CTkLabel(card, text=short_p, font=("Arial", 11), text_color="gray").pack(pady=5)
+
+    def vault_toggle_select_all(self):
+        is_selected = self.vault_select_all_var.get()
+        for var in self.vault_selected.values():
+            var.set(is_selected)
+
+    def _vault_selected_ids(self):
+        return [eid for eid, var in self.vault_selected.items() if var.get()]
+
+    def vault_prev_page(self):
+        if self.vault_page > 1:
+            self.vault_page -= 1
+            self.load_vault()
+
+    def vault_next_page(self):
+        if self.vault_page < getattr(self, 'vault_total_pages', 1):
+            self.vault_page += 1
+            self.load_vault()
+
+    def vault_release(self):
+        ids = self._vault_selected_ids()
+        if not ids:
+            messagebox.showwarning("Hinweis", "Du hast keine Bilder markiert!")
+            return
+        with db_connection(self.db_path) as conn:
+            placeholders = ",".join(["?"] * len(ids))
+            conn.cursor().execute(f"UPDATE entries SET is_vault=0 WHERE id IN ({placeholders})", ids)
+        self.load_gallery()
+
+    def vault_delete(self):
+        ids = self._vault_selected_ids()
+        if not ids:
+            messagebox.showwarning("Hinweis", "Du hast keine Bilder markiert!")
+            return
+        if messagebox.askyesno("Löschen", f"Möchtest du die {len(ids)} ausgewählten Bilder endgültig löschen?"):
+            self.delete_entries_with_files(ids)
+            self.load_gallery()
+
+    def change_vault_password(self):
+        win = ctk.CTkToplevel(self)
+        win.title("Tresor-Passwort ändern")
+        win.geometry("360x300")
+        win.resizable(False, False)
+        win.after(10, win.lift)
+        win.grab_set()
+
+        ctk.CTkLabel(win, text="Passwort ändern", font=("Arial", 16, "bold")).pack(pady=(20, 10))
+        old_e = ctk.CTkEntry(win, show="•", width=260, placeholder_text="Aktuelles Passwort")
+        old_e.pack(pady=5)
+        new1_e = ctk.CTkEntry(win, show="•", width=260, placeholder_text="Neues Passwort")
+        new1_e.pack(pady=5)
+        new2_e = ctk.CTkEntry(win, show="•", width=260, placeholder_text="Neues Passwort wiederholen")
+        new2_e.pack(pady=5)
+
+        def do_change():
+            if not self._check_vault_password(old_e.get()):
+                messagebox.showerror("Tresor", "Das aktuelle Passwort ist falsch.", parent=win)
+                return
+            new_pw = new1_e.get()
+            if len(new_pw) < 4:
+                messagebox.showwarning("Tresor", "Das neue Passwort muss mindestens 4 Zeichen lang sein.", parent=win)
+                return
+            if new_pw != new2_e.get():
+                messagebox.showwarning("Tresor", "Die neuen Passwörter stimmen nicht überein.", parent=win)
+                return
+            self._set_setting("vault_password", self._hash_password(new_pw))
+            messagebox.showinfo("Tresor", "Passwort geändert.", parent=win)
+            win.destroy()
+
+        ctk.CTkButton(win, text="Speichern", fg_color="#8b5cf6", hover_color="#7c3aed", command=do_change).pack(pady=20)
+
+    # ==========================================
     # MODUL 5: SYSTEM & BACKUP
     # ==========================================
     def setup_system_tab(self):
@@ -1521,7 +1848,8 @@ class DuplicateWindow(ctk.CTkToplevel):
         try:
             with db_connection(self.db_path) as conn:
                 raw_ents = conn.cursor().execute(
-                    "SELECT id, prompt, image_path, date FROM entries WHERE prompt IS NOT NULL AND prompt != ''"
+                    "SELECT id, prompt, image_path, date FROM entries WHERE prompt IS NOT NULL AND prompt != '' "
+                    "AND (is_vault IS NULL OR is_vault = 0)"
                 ).fetchall()
 
             r_threshold = 0.85
